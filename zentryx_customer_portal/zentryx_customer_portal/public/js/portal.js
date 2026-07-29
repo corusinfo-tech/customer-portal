@@ -3,10 +3,13 @@ class ZentryxPortal {
     this.root = document.querySelector(".zcp-shell");
     if (!this.root) return;
     this.chart = null;
+    this.context = null;
+    this.entitlements = [];
     this.bindNavigation();
     this.bindTheme();
     this.bindSearch();
     this.bindTicketForm();
+    this.bindAdministration();
     this.load();
     this.connectRealtime();
   }
@@ -49,7 +52,11 @@ class ZentryxPortal {
     document.getElementById("zcp-ticket-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
-      await this.call("create_ticket", Object.fromEntries(form.entries()));
+      const payload = Object.fromEntries(form.entries());
+      Object.keys(payload).forEach((key) => {
+        if (payload[key] === "") delete payload[key];
+      });
+      await this.call("create_ticket", payload);
       event.currentTarget.reset();
       this.toast("Ticket created");
       await this.loadTickets();
@@ -58,6 +65,9 @@ class ZentryxPortal {
   }
 
   async load() {
+    this.context = await this.call("portal_context");
+    this.applyNavigation();
+    await this.loadEntitlements();
     const summary = await this.call("dashboard_summary");
     this.renderSummary(summary);
     this.renderActivities(summary.recent_activities || []);
@@ -71,7 +81,31 @@ class ZentryxPortal {
       this.loadAmc(),
       this.loadNetwork(),
       this.loadNotifications(),
+      this.loadAdministration(),
     ]);
+  }
+
+  applyNavigation() {
+    const permissions = this.context?.permissions || {};
+    document.querySelectorAll(".zcp-nav [data-permission]").forEach((button) => {
+      const permission = button.dataset.permission;
+      const allowed = this.context?.privileged || permissions[permission] || permissions.view_company_tickets && permission === "view_own_tickets";
+      button.hidden = !allowed;
+    });
+  }
+
+  async loadEntitlements() {
+    const select = document.getElementById("zcp-service-entitlement");
+    if (!select) return;
+    this.entitlements = await this.call("service_entitlements");
+    select.innerHTML = [`<option value="">Select covered service</option>`]
+      .concat(
+        this.entitlements.map((row) => {
+          const label = [row.service_name, row.service_category, row.end_date ? `until ${row.end_date}` : ""].filter(Boolean).join(" · ");
+          return `<option value="${this.escape(row.name)}">${this.escape(label)}</option>`;
+        })
+      )
+      .join("");
   }
 
   renderSummary(summary) {
@@ -116,20 +150,22 @@ class ZentryxPortal {
 
   async loadTickets() {
     const rows = await this.call("tickets");
-    document.getElementById("zcp-tickets").innerHTML = rows.map((row) => this.row(row.subject || row.name, row.status, row.priority)).join("");
+    document.getElementById("zcp-tickets").innerHTML = rows.length
+      ? rows.map((row) => this.row(row.subject || row.name, row.status, row.priority)).join("")
+      : `<div class="zcp-empty">No tickets in your permitted scope.</div>`;
   }
 
   async loadQuotations() {
     const rows = await this.call("quotations");
     document.getElementById("zcp-quotations").innerHTML = rows
-      .map((row) => this.row(row.name, row.status, `${this.currency(row.grand_total)} · <a href="/api/method/frappe.utils.print_format.download_pdf?doctype=Quotation&name=${encodeURIComponent(row.name)}">PDF</a>`))
+      .map((row) => this.row(row.name, row.status, this.currency(row.grand_total)))
       .join("");
   }
 
   async loadInvoices() {
     const rows = await this.call("invoices");
     document.getElementById("zcp-invoices").innerHTML = rows
-      .map((row) => this.row(row.name, row.status, `${this.currency(row.outstanding_amount)} outstanding · <a href="/api/method/frappe.utils.print_format.download_pdf?doctype=Sales Invoice&name=${encodeURIComponent(row.name)}">PDF</a>`))
+      .map((row) => this.row(row.name, row.status, `${this.currency(row.outstanding_amount)} outstanding · <a href="/api/method/zentryx_customer_portal.api.download_invoice_pdf?invoice=${encodeURIComponent(row.name)}">PDF</a>`))
       .join("");
   }
 
@@ -139,23 +175,57 @@ class ZentryxPortal {
   }
 
   async loadAmc() {
-    const rows = await this.call("amc");
-    document.getElementById("zcp-amc").innerHTML = rows.map((row) => this.row(row.contract_number || row.name, row.status, row.end_date)).join("");
+    const rows = await this.call("service_entitlements");
+    document.getElementById("zcp-amc").innerHTML = rows.length
+      ? rows.map((row) => this.row(row.service_name || row.name, row.status, row.end_date || row.service_category)).join("")
+      : `<div class="zcp-empty">No active support service is configured for your account.</div>`;
   }
 
   async loadNetwork() {
     const status = await this.call("network_status");
     const health = status.device_health || [];
     document.getElementById("zcp-network").innerHTML = [
-      this.row("Router Status", status.router_status, "REST placeholder"),
-      this.row("Firewall Status", status.firewall_status, "REST placeholder"),
       ...health.map((device) => this.row(device.hostname, device.status, [device.vendor, device.model].filter(Boolean).join(" "))),
-    ].join("");
+    ].join("") || `<div class="zcp-empty">No customer-visible covered assets are configured.</div>`;
   }
 
   async loadNotifications() {
     const data = await this.call("notifications");
     document.getElementById("zcp-unread").textContent = data.unread_count || 0;
+  }
+
+  bindAdministration() {
+    document.getElementById("zcp-sync")?.addEventListener("click", async () => {
+      await this.call("sync_customers");
+      this.toast("Customer synchronization completed");
+      await this.loadAdministration();
+    });
+  }
+
+  async loadAdministration() {
+    await Promise.all([this.loadCustomers(), this.loadStaff()]);
+  }
+
+  async loadCustomers() {
+    const target = document.getElementById("zcp-customers");
+    if (!target) return;
+    try {
+      const rows = await this.call("portal_customers");
+      target.innerHTML = rows.map((row) => this.row(row.customer_name, row.status, row.erpnext_customer)).join("");
+    } catch {
+      target.innerHTML = `<div class="zcp-empty">Customer administration is not available for this account.</div>`;
+    }
+  }
+
+  async loadStaff() {
+    const target = document.getElementById("zcp-staff");
+    if (!target) return;
+    try {
+      const rows = await this.call("portal_staff");
+      target.innerHTML = rows.map((row) => this.row(row.full_name || row.email, row.user_type, row.permission_group)).join("");
+    } catch {
+      target.innerHTML = `<div class="zcp-empty">Staff management is not available for this account.</div>`;
+    }
   }
 
   showPanel(name) {
@@ -188,4 +258,3 @@ class ZentryxPortal {
 }
 
 document.addEventListener("DOMContentLoaded", () => new ZentryxPortal());
-

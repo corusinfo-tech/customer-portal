@@ -22,24 +22,40 @@ doctype_js = {}
 fixtures = [
     {"dt": "Role", "filters": [["role_name", "in", ["Customer Portal Manager"]]]},
     {"dt": "Custom DocPerm", "filters": [["parent", "in", [
+        "Portal Customer",
+        "Portal Department",
+        "Portal Permission Group",
+        "Portal User",
+        "Portal Sync Log",
+        "Portal SLA Policy",
+        "Portal Audit Log",
         "AMC Contract",
         "Network Device",
         "Maintenance Schedule",
         "Portal Announcement",
         "Customer Document",
         "SLA Report",
+        "Customer Service Entitlement",
+        "Portal Ticket Metadata",
+        "Customer Team Note",
         "Customer Portal Settings",
     ]]]},
 ]
 
 website_route_rules = [
-    {"from_route": "/helpdesk", "to_route": "portal"},
     {"from_route": "/support", "to_route": "portal/support"},
 ]
 
 get_website_user_home_page = "zentryx_customer_portal.boot.get_website_user_home_page"
 boot_session = "zentryx_customer_portal.boot.get_bootinfo"
 after_install = "zentryx_customer_portal.install.after_install"
+after_migrate = "zentryx_customer_portal.install.after_migrate"
+
+scheduler_events = {
+    "daily": [
+        "zentryx_customer_portal.sync.scheduled_sync",
+    ],
+}
 
 permission_query_conditions = {
     "Sales Invoice": "zentryx_customer_portal.permissions.sales_invoice_query",
@@ -55,6 +71,7 @@ permission_query_conditions = {
     "Maintenance Schedule": "zentryx_customer_portal.permissions.maintenance_schedule_query",
     "Customer Document": "zentryx_customer_portal.permissions.customer_document_query",
     "SLA Report": "zentryx_customer_portal.permissions.sla_report_query",
+    "Customer Service Entitlement": "zentryx_customer_portal.permissions.customer_service_entitlement_query",
 }
 
 has_permission = {
@@ -71,4 +88,5 @@ has_permission = {
     "Maintenance Schedule": "zentryx_customer_portal.permissions.has_customer_permission",
     "Customer Document": "zentryx_customer_portal.permissions.has_customer_permission",
     "SLA Report": "zentryx_customer_portal.permissions.has_customer_permission",
+    "Customer Service Entitlement": "zentryx_customer_portal.permissions.has_customer_permission",
 }

@@ -1,9 +1,15 @@
 import frappe
 
+from zentryx_customer_portal.permissions import get_portal_user, is_internal_user
+
 
 def get_website_user_home_page(user=None):
     user = user or frappe.session.user
-    if user and user not in ("Guest", "Administrator"):
+    if user in ("Guest", None):
+        return "/login"
+    if is_internal_user(user):
+        return "/app"
+    if get_portal_user(user):
         return "/portal"
     return "/login"
 

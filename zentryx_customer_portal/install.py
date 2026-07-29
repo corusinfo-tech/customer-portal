@@ -5,12 +5,14 @@ def after_install():
     ensure_role()
     ensure_settings()
     ensure_permission_groups()
+    ensure_default_entitlements()
 
 
 def after_migrate():
     ensure_role()
     ensure_settings()
     ensure_permission_groups()
+    ensure_default_entitlements()
     sync_existing_master_data()
 
 
@@ -58,6 +60,7 @@ def ensure_permission_groups():
             "reply_ticket": 1,
             "upload_attachments": 1,
             "view_own_tickets": 1,
+            "view_sla": 1,
             "view_knowledge_base": 1,
             "download_documents": 1,
         },
@@ -66,22 +69,24 @@ def ensure_permission_groups():
             "reply_ticket": 1,
             "upload_attachments": 1,
             "view_company_tickets": 1,
+            "view_sla": 1,
             "view_knowledge_base": 1,
             "download_documents": 1,
-            "assign_ticket": 1,
-            "escalate_ticket": 1,
             "close_ticket": 1,
-            "merge_ticket": 1,
             "reopen_ticket": 1,
         },
         "Accounts": {
             "view_quotations": 1,
             "view_orders": 1,
             "view_invoices": 1,
+            "download_invoice_pdf": 1,
+            "initiate_invoice_payment": 1,
             "view_payments": 1,
         },
         "Projects": {
             "view_projects": 1,
+            "view_service_contracts": 1,
+            "view_covered_assets": 1,
             "view_tasks": 1,
             "view_timesheets": 1,
         },
@@ -93,28 +98,71 @@ def ensure_permission_groups():
         "Customer Read Only": {
             "read_only": 1,
             "view_company_tickets": 1,
+            "view_sla": 1,
             "view_reports": 1,
             "view_sla_reports": 1,
+            "view_customer_documents": 1,
             "download_documents": 1,
         },
         "Customer Administrator": {
             "create_ticket": 1,
             "reply_ticket": 1,
             "upload_attachments": 1,
+            "reopen_ticket": 1,
+            "close_ticket": 1,
             "view_company_tickets": 1,
+            "view_sla": 1,
             "view_quotations": 1,
             "view_orders": 1,
             "view_invoices": 1,
+            "download_invoice_pdf": 1,
+            "initiate_invoice_payment": 1,
             "view_payments": 1,
             "view_projects": 1,
+            "view_service_contracts": 1,
+            "view_covered_assets": 1,
+            "view_customer_documents": 1,
             "view_reports": 1,
             "view_sla_reports": 1,
             "download_documents": 1,
+            "view_customer_team_notes": 1,
+            "post_customer_team_notes": 1,
             "view_knowledge_base": 1,
             "manage_staff": 1,
             "manage_departments": 1,
             "manage_permissions": 1,
             "manage_notifications": 1,
+        },
+        "Customer Technical User": {
+            "create_ticket": 1,
+            "reply_ticket": 1,
+            "upload_attachments": 1,
+            "view_own_tickets": 1,
+            "view_department_tickets": 1,
+            "view_sla": 1,
+            "view_service_contracts": 1,
+            "view_covered_assets": 1,
+            "view_customer_team_notes": 1,
+            "post_customer_team_notes": 1,
+        },
+        "Customer Accounts User": {
+            "create_ticket": 1,
+            "reply_ticket": 1,
+            "view_own_tickets": 1,
+            "view_invoices": 1,
+            "download_invoice_pdf": 1,
+            "initiate_invoice_payment": 1,
+            "view_payments": 1,
+            "view_quotations": 1,
+            "view_orders": 1,
+        },
+        "Customer Project/Administration User": {
+            "view_projects": 1,
+            "view_service_contracts": 1,
+            "view_covered_assets": 1,
+            "view_customer_documents": 1,
+            "download_documents": 1,
+            "view_reports": 1,
         },
     }
     for group_name, values in groups.items():
@@ -127,6 +175,38 @@ def ensure_permission_groups():
         for fieldname, value in values.items():
             if hasattr(doc, fieldname):
                 setattr(doc, fieldname, value)
+        doc.insert(ignore_permissions=True)
+
+
+def ensure_default_entitlements():
+    if not (
+        frappe.db.exists("DocType", "Customer Service Entitlement")
+        and frappe.db.exists("DocType", "Portal Customer")
+    ):
+        return
+    for portal_customer, erpnext_customer in frappe.get_all(
+        "Portal Customer",
+        filters={"status": "Active"},
+        fields=["name", "erpnext_customer"],
+        as_list=True,
+    ):
+        if not erpnext_customer:
+            continue
+        if frappe.db.exists(
+            "Customer Service Entitlement",
+            {"portal_customer": portal_customer, "service_category": "General/Commercial Support", "status": "Active"},
+        ):
+            continue
+        doc = frappe.new_doc("Customer Service Entitlement")
+        doc.portal_customer = portal_customer
+        doc.erpnext_customer = erpnext_customer
+        doc.service_name = f"{portal_customer} - General Support"
+        doc.service_category = "General/Commercial Support"
+        doc.status = "Active"
+        doc.support_hours = "Business Hours"
+        doc.response_target_hours = 8
+        doc.resolution_target_hours = 48
+        doc.coverage_description = "General commercial and account support."
         doc.insert(ignore_permissions=True)
 
 

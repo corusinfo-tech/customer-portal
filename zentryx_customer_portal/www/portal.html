@@ -16,20 +16,20 @@
     </div>
     <nav class="zcp-nav">
       <button class="active" data-view="dashboard">{{ _("Dashboard") }}</button>
-      <button data-view="support">{{ _("Support") }}</button>
-      <button data-view="tickets">{{ _("My Tickets") }}</button>
-      <button data-view="knowledge">{{ _("Knowledge Base") }}</button>
-      <button data-view="sales">{{ _("Sales") }}</button>
-      <button data-view="quotations">{{ _("Quotations") }}</button>
-      <button data-view="orders">{{ _("Orders") }}</button>
-      <button data-view="invoices">{{ _("Invoices") }}</button>
-      <button data-view="payments">{{ _("Payments") }}</button>
-      <button data-view="projects">{{ _("Projects") }}</button>
-      <button data-view="amc">{{ _("AMC") }}</button>
-      <button data-view="network">{{ _("Network") }}</button>
-      <button data-view="reports">{{ _("Reports") }}</button>
-      <button data-view="documents">{{ _("Documents") }}</button>
-      <button data-view="admin">{{ _("Customer Admin") }}</button>
+      <button data-view="support" data-permission="create_ticket">{{ _("Support") }}</button>
+      <button data-view="tickets" data-permission="view_own_tickets">{{ _("My Tickets") }}</button>
+      <button data-view="knowledge" data-permission="view_knowledge_base">{{ _("Knowledge Base") }}</button>
+      <button data-view="sales" data-permission="view_quotations">{{ _("Sales") }}</button>
+      <button data-view="quotations" data-permission="view_quotations">{{ _("Quotations") }}</button>
+      <button data-view="orders" data-permission="view_orders">{{ _("Orders") }}</button>
+      <button data-view="invoices" data-permission="view_invoices">{{ _("Invoices") }}</button>
+      <button data-view="payments" data-permission="view_payments">{{ _("Payments") }}</button>
+      <button data-view="projects" data-permission="view_projects">{{ _("Projects") }}</button>
+      <button data-view="amc" data-permission="view_service_contracts">{{ _("Services") }}</button>
+      <button data-view="network" data-permission="view_covered_assets">{{ _("Assets") }}</button>
+      <button data-view="reports" data-permission="view_reports">{{ _("Reports") }}</button>
+      <button data-view="documents" data-permission="view_customer_documents">{{ _("Documents") }}</button>
+      <button data-view="admin" data-permission="manage_staff">{{ _("Customer Admin") }}</button>
       <button data-view="settings">{{ _("Settings") }}</button>
       <button data-view="profile">{{ _("Profile") }}</button>
       <a href="/?cmd=web_logout">{{ _("Logout") }}</a>
@@ -73,7 +73,10 @@
         <div class="zcp-panel-head"><h2>{{ _("Create Ticket") }}</h2></div>
         <form id="zcp-ticket-form" class="zcp-form">
           <input name="subject" placeholder="{{ _('Subject') }}" required>
-          <input name="customer" placeholder="{{ _('Customer ID for staff users') }}">
+          <select name="service_entitlement" id="zcp-service-entitlement" required>
+            <option value="">{{ _("Select covered service") }}</option>
+          </select>
+          <input name="affected_asset" placeholder="{{ _('Affected asset, service, domain, or location') }}">
           <select name="priority">
             <option>Low</option><option selected>Medium</option><option>High</option><option>Urgent</option>
           </select>
