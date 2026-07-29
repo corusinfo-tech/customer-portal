@@ -39,12 +39,13 @@ fixtures = [
         "Portal Announcement",
         "Customer Document",
         "SLA Report",
+        "Customer Service Entitlement",
+        "Customer Team Note",
         "Customer Portal Settings",
     ]]]},
 ]
 
 website_route_rules = [
-    {"from_route": "/helpdesk", "to_route": "portal"},
     {"from_route": "/support", "to_route": "portal/support"},
 ]
 
@@ -73,6 +74,7 @@ permission_query_conditions = {
     "Maintenance Schedule": "zentryx_customer_portal.permissions.maintenance_schedule_query",
     "Customer Document": "zentryx_customer_portal.permissions.customer_document_query",
     "SLA Report": "zentryx_customer_portal.permissions.sla_report_query",
+    "Customer Service Entitlement": "zentryx_customer_portal.permissions.customer_service_entitlement_query",
 }
 
 has_permission = {
@@ -89,4 +91,5 @@ has_permission = {
     "Maintenance Schedule": "zentryx_customer_portal.permissions.has_customer_permission",
     "Customer Document": "zentryx_customer_portal.permissions.has_customer_permission",
     "SLA Report": "zentryx_customer_portal.permissions.has_customer_permission",
+    "Customer Service Entitlement": "zentryx_customer_portal.permissions.has_customer_permission",
 }

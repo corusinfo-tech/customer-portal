@@ -4,6 +4,7 @@ class ZentryxPortal {
     if (!this.root) return;
     this.chart = null;
     this.context = null;
+    this.entitlements = [];
     this.bindNavigation();
     this.bindTheme();
     this.bindSearch();
@@ -49,7 +50,8 @@ class ZentryxPortal {
 
   bindTicketForm() {
     document.getElementById("zcp-ticket-customer")?.addEventListener("change", () => this.loadPreviousTickets());
-    document.getElementById("zcp-service-department")?.addEventListener("change", () => {
+    document.getElementById("zcp-ticket-customer")?.addEventListener("change", () => this.loadEntitlements());
+    document.getElementById("zcp-service-entitlement")?.addEventListener("change", () => {
       this.loadPreviousTickets();
       this.loadSimilarTickets();
     });
@@ -194,7 +196,8 @@ class ZentryxPortal {
   }
 
   async loadTicketControls() {
-    await Promise.all([this.loadSelectableCustomers(), this.loadServiceDepartments()]);
+    await this.loadSelectableCustomers();
+    await this.loadEntitlements();
   }
 
   async loadSelectableCustomers() {
@@ -211,23 +214,30 @@ class ZentryxPortal {
     }
   }
 
-  async loadServiceDepartments() {
-    const select = document.getElementById("zcp-service-department");
+  async loadEntitlements() {
+    const select = document.getElementById("zcp-service-entitlement");
     if (!select) return;
-    const rows = await this.call("service_departments");
-    select.innerHTML = `<option value="">Select service department</option>` + rows
-      .map((row) => `<option value="${this.escape(row.name)}">${this.escape(row.department_name)}</option>`)
+    const customer = document.getElementById("zcp-ticket-customer")?.value;
+    const args = customer ? { customer } : {};
+    const rows = await this.call("service_entitlements", args);
+    this.entitlements = rows || [];
+    select.innerHTML = `<option value="">Select covered service</option>` + this.entitlements
+      .map((row) => {
+        const label = [row.service_name, row.service_category, row.end_date ? `until ${row.end_date}` : ""].filter(Boolean).join(" · ");
+        return `<option value="${this.escape(row.name)}">${this.escape(label)}</option>`;
+      })
       .join("");
   }
 
   async loadPreviousTickets() {
     const target = document.getElementById("zcp-previous-tickets");
     const customer = document.getElementById("zcp-ticket-customer")?.value;
+    const entitlement = this.selectedEntitlement();
     if (!target || !customer) return;
     try {
       const rows = await this.call("previous_tickets", {
         customer,
-        service_department: document.getElementById("zcp-service-department")?.value,
+        service_department: entitlement?.service_department || entitlement?.support_department,
       });
       target.innerHTML = rows.length
         ? rows.map((row) => this.row(row.subject || row.name, row.status, row.service_department || row.priority)).join("")
@@ -240,7 +250,8 @@ class ZentryxPortal {
   async loadSimilarTickets() {
     const target = document.getElementById("zcp-similar-tickets");
     const customer = document.getElementById("zcp-ticket-customer")?.value;
-    const service_department = document.getElementById("zcp-service-department")?.value;
+    const entitlement = this.selectedEntitlement();
+    const service_department = entitlement?.service_department || entitlement?.support_department;
     const subject = document.querySelector("#zcp-ticket-form [name='subject']")?.value;
     if (!target || !customer || !service_department || !subject || subject.length < 4) return;
     try {
@@ -251,6 +262,11 @@ class ZentryxPortal {
     } catch {
       target.innerHTML = "";
     }
+  }
+
+  selectedEntitlement() {
+    const name = document.getElementById("zcp-service-entitlement")?.value;
+    return this.entitlements.find((row) => row.name === name);
   }
 
   bindAdministration() {

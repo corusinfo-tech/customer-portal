@@ -17,6 +17,7 @@ CUSTOMER_FIELD_BY_DOCTYPE = {
     "Maintenance Schedule": "customer",
     "Customer Document": "customer",
     "SLA Report": "customer",
+    "Customer Service Entitlement": "erpnext_customer",
 }
 
 INTERNAL_USER_TYPES = {"System User"}
@@ -70,6 +71,7 @@ def get_portal_scope(user: str | None = None) -> dict:
             "customer": None,
             "portal_customer": None,
             "portal_user": None,
+            "contact": None,
             "department": None,
             "service_department": None,
             "user_type": "Internal",
@@ -87,6 +89,7 @@ def get_portal_scope(user: str | None = None) -> dict:
             "customer": None,
             "portal_customer": None,
             "portal_user": internal_user.name,
+            "contact": None,
             "department": None,
             "service_department": internal_user.service_department,
             "user_type": "Internal",
@@ -112,6 +115,7 @@ def get_portal_scope(user: str | None = None) -> dict:
         "customer": portal_user.erpnext_customer,
         "portal_customer": portal_user.portal_customer,
         "portal_user": portal_user.name,
+        "contact": portal_user.contact,
         "department": portal_user.department,
         "service_department": None,
         "user_type": portal_user.user_type,
@@ -158,8 +162,10 @@ def has_portal_permission(permission: str, scope: dict | None = None) -> bool:
     scope = scope or get_portal_scope()
     if scope["privileged"]:
         return True
-    if scope["user_type"] == CUSTOMER_READ_ONLY_TYPE and permission.startswith(("view_", "read_")):
-        return True
+    if scope["user_type"] == CUSTOMER_READ_ONLY_TYPE:
+        return bool(scope["permissions"].get(permission)) and permission.startswith(("view_", "read_", "download_"))
+    if scope["permissions"].get("read_only") and not permission.startswith(("view_", "read_", "download_")):
+        return False
     return bool(scope["permissions"].get(permission))
 
 
@@ -224,6 +230,10 @@ def customer_document_query(user=None):
 
 def sla_report_query(user=None):
     return _query_for("SLA Report", user)
+
+
+def customer_service_entitlement_query(user=None):
+    return _query_for("Customer Service Entitlement", user)
 
 
 def get_payment_permission_query_conditions(user: str | None = None) -> str:
@@ -353,12 +363,35 @@ def can_access_service_department(scope: dict, service_department: str | None) -
     return True
 
 
+def can_access_entitlement(entitlement, scope: dict | None = None, require_active=True) -> bool:
+    scope = scope or get_portal_scope()
+    if scope["privileged"]:
+        return True
+    if require_active and entitlement.status != "Active":
+        return False
+    if not can_access_customer(scope, entitlement.erpnext_customer, entitlement.portal_customer):
+        return False
+    service_department = getattr(entitlement, "service_department", None) or getattr(entitlement, "support_department", None)
+    if service_department and not can_access_service_department(scope, service_department):
+        return False
+    if getattr(entitlement, "allowed_customer_departments", None) and scope.get("department"):
+        allowed = _split_lines(entitlement.allowed_customer_departments)
+        if allowed and scope["department"] not in allowed:
+            return False
+    if getattr(entitlement, "allowed_portal_users", None):
+        allowed = _split_lines(entitlement.allowed_portal_users)
+        if allowed and scope["portal_user"] not in allowed:
+            return False
+    return True
+
+
 def can_access_ticket(ticket_doctype: str, ticket: str, scope: dict | None = None) -> bool:
     scope = scope or get_portal_scope()
     metadata = get_ticket_metadata(ticket_doctype, ticket)
     if metadata:
+        service_department = getattr(metadata, "service_department", None) or getattr(metadata, "support_department", None)
         return can_access_customer(scope, metadata.erpnext_customer, metadata.portal_customer) and can_access_service_department(
-            scope, metadata.service_department
+            scope, service_department
         )
     customer = frappe.db.get_value(ticket_doctype, ticket, "customer")
     return can_access_customer(scope, erpnext_customer=customer)
@@ -397,7 +430,17 @@ def _existing_customer(customer: str | None) -> str | None:
 
 def _permission_map(portal_user) -> dict:
     if portal_user.user_type == CUSTOMER_READ_ONLY_TYPE:
-        return {"view_company_tickets": True, "view_reports": True, "view_sla_reports": True}
+        return {
+            "read_only": True,
+            "view_company_tickets": True,
+            "view_reports": True,
+            "view_sla_reports": True,
+            "view_sla": True,
+            "view_service_contracts": True,
+            "view_customer_documents": True,
+            "download_documents": True,
+            "download_invoice_pdf": True,
+        }
     permissions = {}
 
     if portal_user.permission_group:
@@ -417,15 +460,27 @@ def _permission_map(portal_user) -> dict:
                 "create_ticket": True,
                 "reply_ticket": True,
                 "upload_attachments": True,
+                "reopen_ticket": True,
+                "close_ticket": True,
+                "merge_ticket": True,
                 "view_company_tickets": True,
+                "view_sla": True,
                 "view_quotations": True,
                 "view_orders": True,
                 "view_invoices": True,
                 "view_payments": True,
+                "download_invoice_pdf": True,
+                "initiate_invoice_payment": True,
                 "view_projects": True,
+                "view_service_contracts": True,
+                "view_covered_assets": True,
+                "view_customer_documents": True,
+                "view_amc": True,
                 "view_reports": True,
                 "view_sla_reports": True,
                 "download_documents": True,
+                "view_customer_team_notes": True,
+                "post_customer_team_notes": True,
                 "view_knowledge_base": True,
                 "manage_staff": True,
                 "manage_departments": True,
@@ -434,6 +489,10 @@ def _permission_map(portal_user) -> dict:
             }
         )
     return permissions
+
+
+def _split_lines(value):
+    return [item.strip() for item in (value or "").replace(",", "\n").splitlines() if item.strip()]
 
 
 def _internal_permission_map(internal_user) -> dict:

@@ -10,4 +10,5 @@ class PortalTicketMetadata(Document):
             frappe.throw(f"{self.ticket_doctype} {self.ticket} does not exist.")
         if self.primary_ticket and self.primary_ticket == self.ticket:
             frappe.throw("Primary ticket cannot be the same ticket.")
-
+        if self.merged_into_ticket and self.merged_into_ticket == self.ticket:
+            frappe.throw("Merged-into ticket cannot be the same ticket.")
