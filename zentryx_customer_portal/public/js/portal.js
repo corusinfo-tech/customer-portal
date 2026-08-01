@@ -48,7 +48,11 @@ class ZentryxPortal {
   }
 
   bindTicketForm() {
-    document.getElementById("zcp-ticket-customer")?.addEventListener("change", () => this.loadPreviousTickets());
+    document.getElementById("zcp-ticket-customer")?.addEventListener("change", async () => {
+      await this.loadEntitlements();
+      await this.loadPreviousTickets();
+    });
+    document.getElementById("zcp-service-entitlement")?.addEventListener("change", () => this.applyEntitlement());
     document.getElementById("zcp-service-department")?.addEventListener("change", () => {
       this.loadPreviousTickets();
       this.loadSimilarTickets();
@@ -84,9 +88,13 @@ class ZentryxPortal {
       this.safeLoad("tickets", () => this.loadTickets()),
       this.safeLoad("quotations", () => this.loadQuotations()),
       this.safeLoad("invoices", () => this.loadInvoices()),
+      this.safeLoad("orders", () => this.loadOrders()),
+      this.safeLoad("payments", () => this.loadPayments()),
       this.safeLoad("projects", () => this.loadProjects()),
       this.safeLoad("amc", () => this.loadAmc()),
       this.safeLoad("network", () => this.loadNetwork()),
+      this.safeLoad("reports", () => this.loadReports()),
+      this.safeLoad("documents", () => this.loadDocuments()),
       this.safeLoad("dashboard", () => this.loadNotifications()),
       this.safeLoad("admin", () => this.loadAdministration()),
       this.safeLoad("support", () => this.loadTicketControls()),
@@ -151,21 +159,78 @@ class ZentryxPortal {
 
   async loadTickets() {
     const rows = await this.call("tickets");
-    document.getElementById("zcp-tickets").innerHTML = rows.map((row) => this.row(row.subject || row.name, row.status, row.priority)).join("");
+    document.getElementById("zcp-tickets").innerHTML = rows.map((row) => this.row(row.subject || row.name, row.status, `${this.escape(row.priority)} · <button class="zcp-link" data-ticket="${this.escape(row.name)}">View</button>`)).join("");
+    document.querySelectorAll("[data-ticket]").forEach((button) => button.addEventListener("click", () => this.showTicketDetail(button.dataset.ticket)));
+  }
+
+  async showTicketDetail(ticket) {
+    const target = document.getElementById("zcp-ticket-detail");
+    const data = await this.call("ticket_detail", { ticket });
+    const timeline = (data.comments || []).map((item) => this.row(item.owner, item.creation, this.escape(item.content))).join("");
+    const files = (data.attachments || []).map((item) => `<a href="${this.escape(item.file_url)}">${this.escape(item.file_name)}</a>`).join(" · ");
+    target.innerHTML = `<div class="zcp-panel-head"><h2>${this.escape(data.ticket.subject)}</h2><span>${this.escape(data.ticket.status)}</span></div><p>${this.escape(data.ticket.description || "")}</p><div class="zcp-list">${timeline || "No public replies yet."}</div><div>${files}</div><form id="zcp-attachment-form" class="zcp-form"><input name="attachment" type="file" required><button class="zcp-primary" type="submit">Upload attachment</button></form><form id="zcp-reply-form" class="zcp-form"><textarea name="message" rows="3" required placeholder="Write a reply"></textarea><button class="zcp-primary" type="submit">Reply</button></form>`;
+    target.classList.remove("d-none");
+    target.querySelector("#zcp-reply-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const message = new FormData(event.currentTarget).get("message");
+      await this.call("reply_ticket", { ticket, message });
+      this.toast("Reply added");
+      await this.showTicketDetail(ticket);
+    });
+    target.querySelector("#zcp-attachment-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const file = new FormData(event.currentTarget).get("attachment");
+      const content = await this.readFile(file);
+      await this.call("upload_ticket_attachment", { ticket, file_name: file.name, content });
+      this.toast("Attachment uploaded");
+      await this.showTicketDetail(ticket);
+    });
   }
 
   async loadQuotations() {
     const rows = await this.call("quotations");
     document.getElementById("zcp-quotations").innerHTML = rows
-      .map((row) => this.row(row.name, row.status, `${this.currency(row.grand_total)} · <a href="/api/method/frappe.utils.print_format.download_pdf?doctype=Quotation&name=${encodeURIComponent(row.name)}">PDF</a>`))
+      .map((row) => this.row(row.name, row.status, `${this.currency(row.grand_total)} · <a href="/api/method/zentryx_customer_portal.api.download_pdf?doctype=Quotation&name=${encodeURIComponent(row.name)}">PDF</a> · <button class="zcp-link" data-quotation="${this.escape(row.name)}" data-action="accept">Accept</button> · <button class="zcp-link" data-quotation="${this.escape(row.name)}" data-action="decline">Decline</button> · <button class="zcp-link" data-quotation="${this.escape(row.name)}" data-action="request_revision">Request revision</button>`))
       .join("");
+    document.querySelectorAll("[data-quotation]").forEach((button) => button.addEventListener("click", async () => {
+      const comment = button.dataset.action === "request_revision" ? window.prompt("Describe the requested changes") : null;
+      if (button.dataset.action === "request_revision" && !comment) return;
+      const result = await this.call("quotation_action", { quotation: button.dataset.quotation, action: button.dataset.action, comment });
+      this.toast(`Response recorded: ${result.status}`);
+    }));
   }
 
   async loadInvoices() {
     const rows = await this.call("invoices");
     document.getElementById("zcp-invoices").innerHTML = rows
-      .map((row) => this.row(row.name, row.status, `${this.currency(row.outstanding_amount)} outstanding · <a href="/api/method/frappe.utils.print_format.download_pdf?doctype=Sales Invoice&name=${encodeURIComponent(row.name)}">PDF</a>`))
+      .map((row) => this.row(row.name, row.status, `${this.currency(row.outstanding_amount)} outstanding · <a href="/api/method/zentryx_customer_portal.api.download_pdf?doctype=Sales%20Invoice&name=${encodeURIComponent(row.name)}">PDF</a>${Number(row.outstanding_amount) > 0 ? ` · <button class="zcp-link" data-pay-invoice="${this.escape(row.name)}">Pay</button>` : ""}`))
       .join("");
+    document.querySelectorAll("[data-pay-invoice]").forEach((button) => button.addEventListener("click", async () => {
+      const result = await this.call("request_invoice_payment", { invoice: button.dataset.payInvoice });
+      if (result.payment_url) window.location.href = result.payment_url;
+      else this.toast(`Payment Request ${result.name} is ready`);
+    }));
+  }
+
+  async loadOrders() {
+    const rows = await this.call("sales_orders");
+    document.getElementById("zcp-orders").innerHTML = rows.map((row) => this.row(row.name, row.status, `${this.currency(row.grand_total)} · <a href="/api/method/zentryx_customer_portal.api.download_pdf?doctype=Sales%20Order&name=${encodeURIComponent(row.name)}">PDF</a>`)).join("");
+  }
+
+  async loadPayments() {
+    const [requests, payments] = await Promise.all([this.call("payment_requests"), this.call("payments")]);
+    document.getElementById("zcp-payment-requests").innerHTML = requests.map((row) => this.row(row.name, row.status, row.payment_url ? `<a href="${this.escape(row.payment_url)}">Continue payment</a>` : this.currency(row.grand_total))).join("");
+    document.getElementById("zcp-payments").innerHTML = payments.map((row) => this.row(row.name, row.status, this.currency(row.paid_amount))).join("");
+  }
+
+  async loadReports() {
+    const rows = await this.call("sla_reports");
+    document.getElementById("zcp-reports").innerHTML = rows.map((row) => this.row(row.report_period, `${row.achieved_uptime || 0}% uptime`, row.report_file ? `<a href="/api/method/zentryx_customer_portal.api.download_sla_report?report=${encodeURIComponent(row.name)}">Download</a>` : "")).join("");
+  }
+
+  async loadDocuments() {
+    const rows = await this.call("documents");
+    document.getElementById("zcp-documents").innerHTML = rows.map((row) => this.row(row.title, row.document_type, `<a href="/api/method/zentryx_customer_portal.api.download_document?document=${encodeURIComponent(row.name)}">Download</a>`)).join("");
   }
 
   async loadProjects() {
@@ -195,6 +260,7 @@ class ZentryxPortal {
 
   async loadTicketControls() {
     await Promise.all([this.loadSelectableCustomers(), this.loadServiceDepartments()]);
+    await this.loadEntitlements();
   }
 
   async loadSelectableCustomers() {
@@ -220,13 +286,38 @@ class ZentryxPortal {
       .join("");
   }
 
+  async loadEntitlements() {
+    const select = document.getElementById("zcp-service-entitlement");
+    if (!select) return;
+    const customer = document.getElementById("zcp-ticket-customer")?.value;
+    try {
+      const rows = await this.call("service_entitlements", customer ? { customer } : {});
+      this.entitlements = rows;
+      select.innerHTML = `<option value="">Select covered service</option>` + rows.map((row) => `<option value="${this.escape(row.name)}">${this.escape(row.service_name)}</option>`).join("");
+      this.applyEntitlement();
+    } catch {
+      select.innerHTML = `<option value="">No active covered services</option>`;
+    }
+  }
+
+  applyEntitlement() {
+    const name = document.getElementById("zcp-service-entitlement")?.value;
+    const row = (this.entitlements || []).find((item) => item.name === name);
+    const department = document.getElementById("zcp-service-department");
+    if (department) department.value = row?.service_department || "";
+    const target = document.getElementById("zcp-entitlement-details");
+    if (target) target.textContent = row ? `Support: ${row.support_hours || "as contracted"} · Response: ${this.duration(row.response_target)} · Resolution: ${this.duration(row.resolution_target)} · Valid until ${row.valid_until}` : "Select a covered service to see support hours and SLA targets.";
+    this.loadPreviousTickets();
+    this.loadSimilarTickets();
+  }
+
   async loadPreviousTickets() {
     const target = document.getElementById("zcp-previous-tickets");
     const customer = document.getElementById("zcp-ticket-customer")?.value;
-    if (!target || !customer) return;
+    if (!target) return;
     try {
       const rows = await this.call("previous_tickets", {
-        customer,
+        ...(customer ? { customer } : {}),
         service_department: document.getElementById("zcp-service-department")?.value,
       });
       target.innerHTML = rows.length
@@ -242,9 +333,9 @@ class ZentryxPortal {
     const customer = document.getElementById("zcp-ticket-customer")?.value;
     const service_department = document.getElementById("zcp-service-department")?.value;
     const subject = document.querySelector("#zcp-ticket-form [name='subject']")?.value;
-    if (!target || !customer || !service_department || !subject || subject.length < 4) return;
+    if (!target || !service_department || !subject || subject.length < 4) return;
     try {
-      const rows = await this.call("similar_tickets", { customer, service_department, subject });
+      const rows = await this.call("similar_tickets", { ...(customer ? { customer } : {}), service_department, subject });
       target.innerHTML = rows.length
         ? rows.map((row) => this.row(row.subject || row.name, `${row.status} · ${Math.round(row.similarity_score * 100)}%`, `<a href="${row.view_url}">View</a>`)).join("")
         : `<div class="zcp-empty">No similar tickets found.</div>`;
@@ -259,10 +350,24 @@ class ZentryxPortal {
       this.toast("Customer synchronization completed");
       await this.loadAdministration();
     });
+    document.getElementById("zcp-staff-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await this.call("invite_staff", Object.fromEntries(new FormData(event.currentTarget).entries()));
+      event.currentTarget.reset();
+      this.toast("Staff invitation created");
+      await this.loadStaff();
+    });
+    document.getElementById("zcp-department-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      await this.call("save_department", Object.fromEntries(new FormData(event.currentTarget).entries()));
+      event.currentTarget.reset();
+      this.toast("Department saved");
+      await this.loadDepartments();
+    });
   }
 
   async loadAdministration() {
-    await Promise.all([this.loadCustomers(), this.loadStaff()]);
+    await Promise.all([this.loadCustomers(), this.loadStaff(), this.loadDepartments(), this.loadPermissionGroups()]);
   }
 
   async loadCustomers() {
@@ -281,10 +386,33 @@ class ZentryxPortal {
     if (!target) return;
     try {
       const rows = await this.call("portal_staff");
-      target.innerHTML = rows.map((row) => this.row(row.full_name || row.email, row.user_type, row.permission_group)).join("");
+      target.innerHTML = rows.map((row) => this.row(row.full_name || row.email, row.user_type, `${this.escape(row.permission_group || "")} · <button class="zcp-link" data-staff-toggle="${this.escape(row.name)}" data-enabled="${row.enabled ? 0 : 1}">${row.enabled ? "Disable" : "Enable"}</button> · <button class="zcp-link" data-staff-reset="${this.escape(row.name)}">Reset password</button>`)).join("");
+      document.querySelectorAll("[data-staff-toggle]").forEach((button) => button.addEventListener("click", async () => {
+        await this.call("set_staff_enabled", { portal_user: button.dataset.staffToggle, enabled: button.dataset.enabled });
+        await this.loadStaff();
+      }));
+      document.querySelectorAll("[data-staff-reset]").forEach((button) => button.addEventListener("click", async () => {
+        await this.call("reset_staff_password", { portal_user: button.dataset.staffReset });
+        this.toast("Password reset email sent");
+      }));
     } catch {
       target.innerHTML = `<div class="zcp-empty">Staff management is not available for this account.</div>`;
     }
+  }
+
+  async loadDepartments() {
+    const target = document.getElementById("zcp-departments");
+    if (!target) return;
+    const rows = await this.call("portal_departments");
+    target.innerHTML = rows.map((row) => this.row(row.department_name, row.enabled ? "Enabled" : "Disabled", "")).join("");
+    const select = document.getElementById("zcp-staff-department");
+    if (select) select.innerHTML = `<option value="">Department</option>` + rows.filter((row) => row.enabled).map((row) => `<option value="${this.escape(row.name)}">${this.escape(row.department_name)}</option>`).join("");
+  }
+
+  async loadPermissionGroups() {
+    const rows = await this.call("permission_groups");
+    const select = document.getElementById("zcp-staff-permission");
+    if (select) select.innerHTML = `<option value="">Permission group</option>` + rows.map((row) => `<option value="${this.escape(row.name)}">${this.escape(row.group_name)}</option>`).join("");
   }
 
   showPanel(name) {
@@ -303,6 +431,21 @@ class ZentryxPortal {
 
   currency(value) {
     return Number(value || 0).toLocaleString(undefined, { style: "currency", currency: frappe.boot.sysdefaults?.currency || "INR" });
+  }
+
+  duration(seconds) {
+    if (!seconds) return "not specified";
+    const hours = Number(seconds) / 3600;
+    return `${Number.isInteger(hours) ? hours : hours.toFixed(1)}h`;
+  }
+
+  readFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
   }
 
   escape(value) {

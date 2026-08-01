@@ -6,6 +6,7 @@ def after_install():
     ensure_settings()
     ensure_service_departments()
     ensure_permission_groups()
+    ensure_ticket_custom_fields()
 
 
 def after_migrate():
@@ -13,6 +14,7 @@ def after_migrate():
     ensure_settings()
     ensure_service_departments()
     ensure_permission_groups()
+    ensure_ticket_custom_fields()
     sync_existing_master_data()
 
 
@@ -80,6 +82,28 @@ def ensure_permission_groups():
             "view_orders": 1,
             "view_invoices": 1,
             "view_payments": 1,
+        },
+        "Customer Technical User": {
+            "create_ticket": 1,
+            "reply_ticket": 1,
+            "upload_attachments": 1,
+            "view_own_tickets": 1,
+            "view_department_tickets": 1,
+            "view_knowledge_base": 1,
+            "download_documents": 1,
+            "view_amc": 1,
+            "view_sla_reports": 1,
+        },
+        "Customer Project/Administration User": {
+            "create_ticket": 1,
+            "reply_ticket": 1,
+            "view_department_tickets": 1,
+            "view_projects": 1,
+            "view_tasks": 1,
+            "view_timesheets": 1,
+            "view_amc": 1,
+            "view_reports": 1,
+            "download_documents": 1,
         },
         "Ticket Manager": {
             "create_ticket": 1,
@@ -244,6 +268,24 @@ def sync_existing_master_data():
     from zentryx_customer_portal.sync import migrate_existing_portal_users
 
     migrate_existing_portal_users()
+
+
+def ensure_ticket_custom_fields():
+    from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+    field_definitions = [
+        {"fieldname": "custom_zentryx_portal_section", "label": "Zentryx Portal", "fieldtype": "Section Break", "insert_after": "description"},
+        {"fieldname": "custom_portal_customer", "label": "Portal Customer", "fieldtype": "Link", "options": "Portal Customer", "insert_after": "custom_zentryx_portal_section", "read_only": 1},
+        {"fieldname": "custom_service_entitlement", "label": "Service Entitlement", "fieldtype": "Link", "options": "Customer Service Entitlement", "insert_after": "custom_portal_customer", "read_only": 1},
+        {"fieldname": "custom_portal_service_department", "label": "Portal Service Department", "fieldtype": "Link", "options": "Portal Service Department", "insert_after": "custom_service_entitlement", "read_only": 1},
+        {"fieldname": "custom_customer_department", "label": "Customer Department", "fieldtype": "Link", "options": "Portal Department", "insert_after": "custom_portal_service_department", "read_only": 1},
+    ]
+    custom_fields = {}
+    for doctype in ("HD Ticket", "Issue"):
+        if frappe.db.exists("DocType", doctype):
+            custom_fields[doctype] = field_definitions
+    if custom_fields:
+        create_custom_fields(custom_fields, update=True)
 
 
 def _set_if_field(doc, fieldname, value):

@@ -1,0 +1,42 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "autoname": "format:ENT-{#####}",
+ "creation": "2026-08-02 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["portal_customer", "customer", "service_department", "service_name", "category", "status", "valid_from", "valid_until", "support_hours", "sla_policy", "response_target", "resolution_target", "support_team", "covered_assets", "customer_visible_coverage", "allow_ticket_creation"],
+ "fields": [
+  {"fieldname":"portal_customer","fieldtype":"Link","label":"Portal Customer","options":"Portal Customer","reqd":1,"in_list_view":1},
+  {"fieldname":"customer","fieldtype":"Link","label":"ERPNext Customer","options":"Customer","reqd":1,"in_list_view":1},
+  {"fieldname":"service_department","fieldtype":"Link","label":"Service Department","options":"Portal Service Department","reqd":1,"in_list_view":1},
+  {"fieldname":"service_name","fieldtype":"Data","label":"Covered Service","reqd":1,"in_list_view":1},
+  {"fieldname":"category","fieldtype":"Data","label":"Category"},
+  {"default":"Active","fieldname":"status","fieldtype":"Select","label":"Status","options":"Draft\nActive\nSuspended\nExpired\nCancelled","reqd":1,"in_list_view":1},
+  {"fieldname":"valid_from","fieldtype":"Date","label":"Valid From","reqd":1},
+  {"fieldname":"valid_until","fieldtype":"Date","label":"Valid Until","reqd":1},
+  {"fieldname":"support_hours","fieldtype":"Data","label":"Support Hours"},
+  {"fieldname":"sla_policy","fieldtype":"Link","label":"SLA Policy","options":"Portal SLA Policy"},
+  {"fieldname":"response_target","fieldtype":"Duration","label":"Response Target"},
+  {"fieldname":"resolution_target","fieldtype":"Duration","label":"Resolution Target"},
+  {"fieldname":"support_team","fieldtype":"Data","label":"Support Team"},
+  {"fieldname":"covered_assets","fieldtype":"Small Text","label":"Covered Assets"},
+  {"fieldname":"customer_visible_coverage","fieldtype":"Text Editor","label":"Customer-visible Coverage"},
+  {"default":"1","fieldname":"allow_ticket_creation","fieldtype":"Check","label":"Allow Ticket Creation"}
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-08-02 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Zentryx Customer Portal",
+ "name": "Customer Service Entitlement",
+ "naming_rule": "Expression",
+ "owner": "Administrator",
+ "permissions": [
+  {"create":1,"delete":1,"email":1,"export":1,"print":1,"read":1,"report":1,"role":"System Manager","share":1,"write":1},
+  {"create":1,"email":1,"export":1,"print":1,"read":1,"report":1,"role":"Customer Portal Manager","write":1}
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

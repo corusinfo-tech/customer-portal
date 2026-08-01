@@ -17,6 +17,7 @@ CUSTOMER_FIELD_BY_DOCTYPE = {
     "Maintenance Schedule": "customer",
     "Customer Document": "customer",
     "SLA Report": "customer",
+    "Customer Service Entitlement": "customer",
 }
 
 INTERNAL_USER_TYPES = {"System User"}
@@ -65,6 +66,7 @@ def get_portal_scope(user: str | None = None) -> dict:
     user = user or frappe.session.user
     if is_privileged_user(user):
         return {
+            "user": user,
             "internal": True,
             "privileged": True,
             "customer": None,
@@ -82,6 +84,7 @@ def get_portal_scope(user: str | None = None) -> dict:
     internal_user = get_internal_portal_user(user)
     if internal_user:
         return {
+            "user": user,
             "internal": True,
             "privileged": False,
             "customer": None,
@@ -107,6 +110,7 @@ def get_portal_scope(user: str | None = None) -> dict:
         )
 
     return {
+        "user": user,
         "internal": False,
         "privileged": False,
         "customer": portal_user.erpnext_customer,
@@ -226,6 +230,10 @@ def sla_report_query(user=None):
     return _query_for("SLA Report", user)
 
 
+def service_entitlement_query(user=None):
+    return _query_for("Customer Service Entitlement", user)
+
+
 def get_payment_permission_query_conditions(user: str | None = None) -> str:
     if is_privileged_user(user):
         return None
@@ -287,9 +295,26 @@ def get_ticket_permission_query_conditions(user: str | None = None) -> str:
     if not customer:
         return "1=0"
     ticket_dt = "HD Ticket" if frappe.db.exists("DocType", "HD Ticket") else "Issue"
-    if ticket_dt == "HD Ticket":
-        return f"coalesce(`tabHD Ticket`.`customer`, '') = {frappe.db.escape(customer)}"
-    return f"coalesce(`tabIssue`.`customer`, '') = {frappe.db.escape(customer)}"
+    customer_condition = f"coalesce(`tab{ticket_dt}`.`customer`, '') = {frappe.db.escape(customer)}"
+    scope = get_portal_scope(user)
+    if has_portal_permission("view_company_tickets", scope):
+        return customer_condition
+    if has_portal_permission("view_department_tickets", scope) and scope["department"]:
+        visibility = (
+            "exists (select 1 from `tabPortal Ticket Metadata` ptm "
+            f"where ptm.ticket_doctype = {frappe.db.escape(ticket_dt)} "
+            f"and ptm.ticket = `tab{ticket_dt}`.`name` "
+            f"and ptm.customer_department = {frappe.db.escape(scope['department'])})"
+        )
+    else:
+        visibility = (
+            f"(`tab{ticket_dt}`.`raised_by` = {frappe.db.escape(user or frappe.session.user)} or "
+            "exists (select 1 from `tabPortal Ticket Metadata` ptm "
+            f"where ptm.ticket_doctype = {frappe.db.escape(ticket_dt)} "
+            f"and ptm.ticket = `tab{ticket_dt}`.`name` "
+            f"and ptm.requesting_user = {frappe.db.escape(user or frappe.session.user)}))"
+        )
+    return f"{customer_condition} and {visibility}"
 
 
 def has_customer_permission(doc, user: str | None = None, permission_type: str | None = None) -> bool:
@@ -308,15 +333,18 @@ def has_customer_permission(doc, user: str | None = None, permission_type: str |
     if not customer:
         return False
 
+    if doc.doctype in ("HD Ticket", "Issue"):
+        return can_access_ticket(doc.doctype, doc.name, get_portal_scope(user))
+
     if doc.doctype == "Payment Entry":
         return _payment_belongs_to_customer(doc.name, customer)
+
+    if doc.doctype == "Quotation":
+        return getattr(doc, "quotation_to", None) == "Customer" and getattr(doc, "party_name", None) == customer
 
     fieldname = CUSTOMER_FIELD_BY_DOCTYPE.get(doc.doctype)
     if fieldname and getattr(doc, fieldname, None):
         return getattr(doc, fieldname) == customer
-
-    if doc.doctype == "Quotation":
-        return getattr(doc, "quotation_to", None) == "Customer" and getattr(doc, "party_name", None) == customer
 
     return False
 
@@ -326,6 +354,8 @@ def can_manage_customer_staff(scope: dict, portal_customer: str | None = None) -
         return True
     if not has_portal_permission("manage_staff", scope):
         return False
+    if scope["internal"]:
+        return not portal_customer or can_access_customer(scope, portal_customer=portal_customer)
     return not portal_customer or portal_customer == scope["portal_customer"]
 
 
@@ -357,11 +387,26 @@ def can_access_ticket(ticket_doctype: str, ticket: str, scope: dict | None = Non
     scope = scope or get_portal_scope()
     metadata = get_ticket_metadata(ticket_doctype, ticket)
     if metadata:
-        return can_access_customer(scope, metadata.erpnext_customer, metadata.portal_customer) and can_access_service_department(
-            scope, metadata.service_department
-        )
+        if not can_access_customer(scope, metadata.erpnext_customer, metadata.portal_customer):
+            return False
+        if not can_access_service_department(scope, metadata.service_department):
+            return False
+        if scope["internal"]:
+            return True
+        if has_portal_permission("view_company_tickets", scope):
+            return True
+        if has_portal_permission("view_department_tickets", scope):
+            return bool(scope["department"] and metadata.customer_department == scope["department"])
+        return metadata.requesting_user == scope.get("user", frappe.session.user)
     customer = frappe.db.get_value(ticket_doctype, ticket, "customer")
-    return can_access_customer(scope, erpnext_customer=customer)
+    if not can_access_customer(scope, erpnext_customer=customer):
+        return False
+    if scope["internal"] or has_portal_permission("view_company_tickets", scope):
+        return True
+    if has_portal_permission("view_department_tickets", scope):
+        return False
+    raised_by = frappe.db.get_value(ticket_doctype, ticket, "raised_by")
+    return raised_by == scope.get("user", frappe.session.user)
 
 
 def get_ticket_metadata(ticket_doctype: str, ticket: str):

@@ -1,70 +1,60 @@
 # Zentryx Customer Portal
 
-`zentryx_customer_portal` is a production-ready Frappe v16 application that provides a modern customer self-service portal for ERPNext, CRM v2 and Helpdesk without modifying ERPNext core.
+`zentryx_customer_portal` is a Frappe v16 / ERPNext v16 customer-facing managed-services portal for Zentryx Global Systems Private Limited.
 
-## Features
+The architectural rule is **one native support ticket, two interfaces**: customers use `/portal`; employees continue to use the native Frappe Helpdesk and Desk workspaces. The app never redirects `/helpdesk` and does not override framework, ERPNext, or Helpdesk core files.
 
-- Website-user-only `/portal` dashboard
-- Custom portal identity model independent of ERPNext Portal User permissions
-- Portal Customer, Portal Department, Portal User and configurable Portal Permission Group records
-- Customer-scoped support tickets, invoices, quotations, sales orders, projects, payments and delivery notes
-- Custom DocTypes for AMC contracts, network devices, maintenance schedules, portal announcements, customer documents and SLA reports
-- Bootstrap 5 responsive portal UI with light/dark mode
-- REST API endpoints with explicit customer ownership checks
-- Permission query hooks and document-level permission hooks
-- Dashboard summary, notification bell, global search and integration-ready network status placeholders
+## Version 0.6 capabilities
+
+- Website-user portal at `/portal`, with customer, department, own-ticket, read-only, and permission-group scopes enforced by every server endpoint.
+- Native `HD Ticket` creation when Helpdesk is installed, with `Issue` fallback only when it is not.
+- Mandatory active **Customer Service Entitlement** validation for portal ticket creation, including customer ownership, coverage dates, status, service department, SLA targets, support team, and covered assets.
+- App-owned ticket metadata and additive native-ticket custom fields; Helpdesk assignment, teams, status, SLA, communications, escalation, and resolution remain authoritative.
+- Customer-safe ticket lists and details, replies, attachments, previous-ticket lookup, and duplicate discovery.
+- Customer-scoped quotations, sales orders, invoices, Payment Requests, payments, projects, contracts, assets, SLA reports, and protected downloads.
+- Quotation accept, decline, and revision-request responses recorded in the portal audit trail without incorrectly forcing native ERPNext workflow status.
+- Customer Administrator APIs for departments, invitations, permission groups, enable/disable, and password reset.
+- Responsive navigation, dark mode, dashboard, global search, notifications, and profile settings.
+
+The portal never trusts browser-submitted invoice totals or payment details. Payment Requests are built from the submitted ERPNext Sales Invoice and its server-calculated outstanding amount; open requests are reused.
 
 ## Install
 
-From a Bench environment running Frappe v16, ERPNext v16 and Python 3.12:
+From a Frappe v16 bench using Python 3.12:
 
 ```bash
-bench get-app https://github.com/zentryx/zentryx_customer_portal.git
+bench get-app https://github.com/corusinfo-tech/customer-portal.git
 bench --site your-site.local install-app zentryx_customer_portal
-bench --site your-site.local migrate
-bench --site your-site.local clear-cache
-```
-
-After installation, website users are sent to `/portal` after login. Desk access is not required for customers.
-
-## Configuration
-
-Open **Customer Portal Settings** in Desk as a System Manager and configure:
-
-- Enabled modules
-- Logo and theme colors
-- Footer and support contact
-- Landing page
-
-## Development
-
-```bash
-bench --site your-site.local run-tests --app zentryx_customer_portal
-```
-
-This app does not modify ERPNext, CRM or Helpdesk core. All integrations use Frappe hooks, whitelisted methods and standard DocTypes when available.
-
-## Migration To Custom Portal Permissions
-
-Version `0.4.0` adds department-aware internal access and customer-aware ticketing. Normal Frappe `System User` accounts no longer receive unrestricted portal access automatically; internal employees require an enabled **Internal Portal User** profile unless they are privileged administrators.
-
-Portal-created tickets now require a Service Department and write **Portal Ticket Metadata** for customer, department, requester, routing and merge/audit context. Internal ticket creation requires a selected Portal Customer, and the server validates allowed-customer and service-department restrictions.
-
-After deploying the update to an existing site:
-
-```bash
 bench build --app zentryx_customer_portal
 bench --site your-site.local migrate
 bench --site your-site.local clear-cache
 bench restart
 ```
 
-The migration creates default permission groups and synchronizes ERPNext Customers and Contacts into Portal Customer and Portal User records. Administrator and privileged portal managers can access all portal data; ordinary System Users must have an enabled Internal Portal User profile.
-The `0.4.0` migration creates default service departments and internal/customer permission groups when missing. It does not overwrite customized permission groups.
+For an update, pull the app, then run `bench build --app zentryx_customer_portal`, `bench --site your-site.local migrate`, clear the cache, and restart the bench.
 
-Customer administrators can manage staff through the Customer Administration APIs and portal UI. ERPNext remains the master source for Customers, Contacts, Addresses, Projects, Accounts, Sales and Helpdesk records.
+## Configuration
 
+Configure these records in Desk as **System Manager** or **Customer Portal Manager**:
 
+- Portal Customer
+- Portal User
+- Portal Department
+- Portal Permission Group
+- Customer Service Entitlement
+- Customer Document
+- Customer Portal Settings
 
+Customers must be Website Users with exactly one enabled Portal User profile linked to one active Portal Customer. Ordinary System Users are not redirected to `/portal`; internal access requires an enabled Internal Portal User profile unless the account is privileged.
 
-crm  erpnext  frappe  helpdesk  hrms  india_compliance  infintrix_theme  insights  it_management  lms  payments  telephony  wiki  zentryx_customer_portal.zip
+Default customer groups include Customer Administrator, Customer Technical User, Customer Accounts User, Customer Project/Administration User, and Customer Read Only. Existing customized permission groups are not overwritten during migration.
+
+## Upgrade notes and rollback
+
+Version 0.6 is additive. Migration creates the entitlement DocType, app-owned metadata fields, native-ticket custom fields, default permission groups, and missing defaults. It does not delete, recreate, or migrate native Helpdesk tickets. Rollback consists of uninstalling or disabling the app; retain the app-owned DocTypes if their audit history is required.
+
+## Test
+
+```bash
+bench --site your-site.local run-tests --app zentryx_customer_portal
+```
