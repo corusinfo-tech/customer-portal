@@ -3,7 +3,11 @@ import frappe
 
 def get_website_user_home_page(user=None):
     user = user or frappe.session.user
-    if user and user not in ("Guest", "Administrator"):
+    if user in (None, "Guest"):
+        return "/login"
+    if user == "Administrator" or frappe.db.get_value("User", user, "user_type") == "System User":
+        return "/app"
+    if frappe.db.exists("Portal User", {"user": user, "enabled": 1}):
         return "/portal"
     return "/login"
 
@@ -11,10 +15,12 @@ def get_website_user_home_page(user=None):
 def get_bootinfo(bootinfo):
     if frappe.session.user == "Guest":
         return
-    bootinfo.zentryx_customer_portal = {
-        "home_page": "/portal",
-        "settings": get_portal_settings(),
-    }
+    portal_user = frappe.db.exists("Portal User", {"user": frappe.session.user, "enabled": 1})
+    if portal_user:
+        bootinfo.zentryx_customer_portal = {
+            "home_page": "/portal",
+            "settings": get_portal_settings(),
+        }
 
 
 def get_portal_settings():

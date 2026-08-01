@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import base64
 from difflib import SequenceMatcher
 import json
 
 import frappe
 from frappe import _
 from frappe.query_builder.functions import Sum
-from frappe.utils import cint, flt, get_datetime, getdate, now_datetime
+from frappe.utils import cint, flt, get_datetime, getdate, now_datetime, today
 
 from zentryx_customer_portal.permissions import (
     can_manage_customer_staff,
@@ -51,29 +52,27 @@ def portal_context():
 def dashboard_summary():
     scope = get_portal_scope()
     customer = scope["customer"]
-    ticket_dt = _ticket_doctype()
-    open_ticket_filters = _scoped_filters(scope, {"status": ["not in", ["Closed", "Resolved"]]})
-    closed_ticket_filters = _scoped_filters(scope, {"status": ["in", ["Closed", "Resolved"]]})
+    visible_tickets = tickets(100)
 
     summary = {
         "customer": customer,
         "customer_name": _scope_title(scope),
-        "outstanding_amount": _sum("Sales Invoice", "outstanding_amount", _scoped_filters(scope, {"docstatus": 1})),
-        "open_tickets": frappe.db.count(ticket_dt, open_ticket_filters),
-        "closed_tickets": frappe.db.count(ticket_dt, closed_ticket_filters),
+        "outstanding_amount": _sum("Sales Invoice", "outstanding_amount", _scoped_filters(scope, {"docstatus": 1})) if has_portal_permission("view_invoices", scope) else 0,
+        "open_tickets": sum(row.status not in ("Closed", "Resolved") for row in visible_tickets),
+        "closed_tickets": sum(row.status in ("Closed", "Resolved") for row in visible_tickets),
         "pending_quotations": frappe.db.count(
             "Quotation",
             _scoped_filters(scope, {"quotation_to": "Customer", "status": ["not in", ["Ordered", "Lost"]]}, "party_name"),
-        ),
+        ) if has_portal_permission("view_quotations", scope) else 0,
         "active_projects": frappe.db.count(
             "Project", _scoped_filters(scope, {"status": ["not in", ["Completed", "Cancelled"]]})
-        ),
+        ) if has_portal_permission("view_projects", scope) else 0,
         "amc_expiry": frappe.db.get_value(
             "AMC Contract",
             _scoped_filters(scope, {"status": "Active"}),
             "end_date",
             order_by="end_date asc",
-        ),
+        ) if has_portal_permission("view_amc", scope) else None,
         "recent_activities": recent_activities(scope),
         "announcements": announcements(),
     }
@@ -100,11 +99,22 @@ def tickets(limit_page_length=20):
 
 
 @frappe.whitelist()
-def create_ticket(subject, description, priority="Medium", customer=None, service_department=None, customer_department=None):
+def create_ticket(
+    subject,
+    description,
+    entitlement,
+    priority="Medium",
+    customer=None,
+    service_department=None,
+    customer_department=None,
+):
     scope = get_portal_scope()
     require_portal_permission("create_ticket", scope)
     portal_customer, erpnext_customer = _resolve_ticket_customer(scope, customer)
-    service_department = _validate_service_department(scope, service_department)
+    entitlement_doc = _validate_entitlement(scope, portal_customer, erpnext_customer, entitlement)
+    if service_department and service_department != entitlement_doc.service_department:
+        frappe.throw(_("The selected service does not belong to that service department."), frappe.PermissionError)
+    service_department = _validate_service_department(scope, entitlement_doc.service_department)
     customer_department = _validate_customer_department(scope, portal_customer, customer_department)
     doctype = _ticket_doctype()
     doc = frappe.new_doc(doctype)
@@ -115,6 +125,14 @@ def create_ticket(subject, description, priority="Medium", customer=None, servic
         doc.customer = erpnext_customer
     if hasattr(doc, "raised_by"):
         doc.raised_by = frappe.session.user
+    for fieldname, value in {
+        "custom_portal_customer": portal_customer,
+        "custom_service_entitlement": entitlement_doc.name,
+        "custom_portal_service_department": service_department,
+        "custom_customer_department": customer_department,
+    }.items():
+        if doc.meta.has_field(fieldname):
+            doc.set(fieldname, value)
     _apply_service_route(doc, service_department)
     # Portal authorization and customer/department validation have already completed above.
     doc.insert(ignore_permissions=True)
@@ -126,7 +144,9 @@ def create_ticket(subject, description, priority="Medium", customer=None, servic
         portal_customer,
         service_department,
         customer_department,
+        entitlement_doc,
     )
+    _audit("Ticket Created", scope, doctype, doc.name, {"entitlement": entitlement_doc.name})
     frappe.db.commit()
     return {"name": doc.name}
 
@@ -146,6 +166,30 @@ def reply_ticket(ticket, message):
 
 
 @frappe.whitelist()
+def upload_ticket_attachment(ticket, file_name, content, ticket_doctype=None):
+    scope = get_portal_scope()
+    require_portal_permission("upload_attachments", scope)
+    doctype = ticket_doctype or _ticket_doctype()
+    if not can_access_ticket(doctype, ticket, scope):
+        frappe.throw(_("Not permitted."), frappe.PermissionError)
+    if not file_name or not content:
+        frappe.throw(_("Choose a file to upload."), frappe.ValidationError)
+    encoded = content.split(",", 1)[1] if "," in content else content
+    try:
+        file_content = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        frappe.throw(_("Invalid attachment data."), frappe.ValidationError)
+    max_size = cint(frappe.local.conf.get("max_file_size")) or 10 * 1024 * 1024
+    if len(file_content) > max_size:
+        frappe.throw(_("Attachment exceeds the configured file size limit."), frappe.ValidationError)
+    from frappe.utils.file_manager import save_file
+
+    file_doc = save_file(file_name, file_content, doctype, ticket, is_private=1)
+    _audit("Ticket Attachment Uploaded", scope, doctype, ticket, {"file": file_doc.name})
+    return {"name": file_doc.name, "file_name": file_doc.file_name, "file_url": file_doc.file_url}
+
+
+@frappe.whitelist()
 def ticket_detail(ticket, ticket_doctype=None):
     scope = get_portal_scope()
     doctype = ticket_doctype or _ticket_doctype()
@@ -155,11 +199,29 @@ def ticket_detail(ticket, ticket_doctype=None):
     metadata = get_ticket_metadata(doctype, ticket)
     comments = frappe.get_all(
         "Comment",
-        filters={"reference_doctype": doctype, "reference_name": ticket},
+        filters={
+            "reference_doctype": doctype,
+            "reference_name": ticket,
+            "comment_type": "Comment",
+            "owner": frappe.session.user,
+        },
         fields=["name", "comment_type", "content", "owner", "creation"],
         order_by="creation asc",
         limit_page_length=100,
     )
+    communications = frappe.get_all(
+        "Communication",
+        filters={
+            "reference_doctype": doctype,
+            "reference_name": ticket,
+            "communication_type": "Communication",
+        },
+        fields=["name", "content", "sender as owner", "creation"],
+        order_by="creation asc",
+        limit_page_length=100,
+    )
+    comments.extend(communications)
+    comments.sort(key=lambda item: item.creation)
     attachments = frappe.get_all(
         "File",
         filters={"attached_to_doctype": doctype, "attached_to_name": ticket},
@@ -174,7 +236,7 @@ def ticket_detail(ticket, ticket_doctype=None):
         order_by="merged_on desc",
     )
     return {
-        "ticket": doc.as_dict(),
+        "ticket": {field: doc.get(field) for field in ("name", "subject", "status", "priority", "description", "creation", "modified")},
         "metadata": metadata.as_dict() if metadata else None,
         "comments": comments,
         "attachments": attachments,
@@ -219,7 +281,7 @@ def sales_orders(limit_page_length=20):
 def payments(limit_page_length=20):
     scope = get_portal_scope()
     require_portal_permission("view_payments", scope)
-    if scope["internal"]:
+    if scope["privileged"] or (scope["internal"] and scope["access_all_customers"]):
         return frappe.get_all(
             "Payment Entry",
             filters={"docstatus": 1},
@@ -227,7 +289,9 @@ def payments(limit_page_length=20):
             order_by="posting_date desc",
             limit_page_length=_limit_page_length(limit_page_length),
         )
-    customer = scope["customer"]
+    customers = _scope_erp_customers(scope) if scope["internal"] else [scope["customer"]]
+    if not customers:
+        return []
     return frappe.db.sql(
         """
         select distinct pe.name, pe.posting_date, pe.paid_amount, pe.status, per.reference_doctype, per.reference_name
@@ -235,13 +299,66 @@ def payments(limit_page_length=20):
         inner join `tabPayment Entry Reference` per on per.parent = pe.name
         left join `tabSales Invoice` si on si.name = per.reference_name and per.reference_doctype = 'Sales Invoice'
         left join `tabSales Order` so on so.name = per.reference_name and per.reference_doctype = 'Sales Order'
-        where pe.docstatus = 1 and coalesce(si.customer, so.customer) = %(customer)s
+        where pe.docstatus = 1 and coalesce(si.customer, so.customer) in %(customers)s
         order by pe.posting_date desc
         limit %(limit)s
         """,
-        {"customer": customer, "limit": _limit_page_length(limit_page_length)},
+        {"customers": tuple(customers), "limit": _limit_page_length(limit_page_length)},
         as_dict=True,
     )
+
+
+@frappe.whitelist()
+def payment_requests(limit_page_length=20):
+    scope = get_portal_scope()
+    require_portal_permission("view_payments", scope)
+    filters = _scoped_filters(scope, {"payment_request_type": "Inward"}, "party")
+    return frappe.get_all(
+        "Payment Request",
+        filters=filters,
+        fields=["name", "reference_doctype", "reference_name", "grand_total", "currency", "status", "payment_url", "creation"],
+        order_by="creation desc",
+        limit_page_length=_limit_page_length(limit_page_length),
+    )
+
+
+@frappe.whitelist()
+def request_invoice_payment(invoice):
+    scope = get_portal_scope()
+    require_portal_permission("view_payments", scope)
+    invoice_doc = frappe.get_doc("Sales Invoice", invoice)
+    if invoice_doc.docstatus != 1 or not can_access_customer(scope, erpnext_customer=invoice_doc.customer):
+        frappe.throw(_("Not permitted for this invoice."), frappe.PermissionError)
+    outstanding = flt(invoice_doc.outstanding_amount)
+    if outstanding <= 0:
+        frappe.throw(_("This invoice has no outstanding amount."), frappe.ValidationError)
+
+    existing = frappe.db.get_value(
+        "Payment Request",
+        {
+            "reference_doctype": "Sales Invoice",
+            "reference_name": invoice_doc.name,
+            "status": ["not in", ["Paid", "Cancelled", "Failed"]],
+            "docstatus": ["<", 2],
+        },
+        "name",
+        order_by="creation desc",
+    )
+    if existing:
+        request = frappe.get_doc("Payment Request", existing)
+    else:
+        from erpnext.accounts.doctype.payment_request.payment_request import make_payment_request
+
+        request = make_payment_request(
+            dt="Sales Invoice",
+            dn=invoice_doc.name,
+            recipient_id=invoice_doc.contact_email,
+            submit_doc=True,
+            return_doc=True,
+            mute_email=True,
+        )
+    _audit("Invoice Payment Requested", scope, "Sales Invoice", invoice_doc.name, {"payment_request": request.name, "amount": outstanding})
+    return {"name": request.name, "status": request.status, "payment_url": request.payment_url, "amount": outstanding}
 
 
 @frappe.whitelist()
@@ -251,10 +368,65 @@ def documents(limit_page_length=20):
     return frappe.get_all(
         "Customer Document",
         filters=_scoped_filters(scope),
-        fields=["name", "title", "document_type", "reference_doctype", "reference_name", "file", "expires_on"],
+        fields=["name", "title", "document_type", "reference_doctype", "reference_name", "expires_on"],
         order_by="modified desc",
         limit_page_length=_limit_page_length(limit_page_length),
     )
+
+
+@frappe.whitelist()
+def sla_reports(limit_page_length=20):
+    scope = get_portal_scope()
+    require_portal_permission("view_sla_reports", scope)
+    return frappe.get_all(
+        "SLA Report",
+        filters=_scoped_filters(scope),
+        fields=["name", "report_period", "sla_target", "achieved_uptime", "average_response_time", "breaches", "report_file"],
+        order_by="modified desc",
+        limit_page_length=_limit_page_length(limit_page_length),
+    )
+
+
+@frappe.whitelist()
+def download_document(document):
+    scope = get_portal_scope()
+    require_portal_permission("download_documents", scope)
+    row = frappe.db.get_value("Customer Document", document, ["customer", "file", "expires_on"], as_dict=True)
+    if not row or not can_access_customer(scope, erpnext_customer=row.customer):
+        frappe.throw(_("Not permitted for this document."), frappe.PermissionError)
+    if row.expires_on and getdate(row.expires_on) < getdate(today()):
+        frappe.throw(_("This document is no longer available."), frappe.PermissionError)
+    _audit("Document Downloaded", scope, "Customer Document", document)
+    return _download_file_url(row.file)
+
+
+@frappe.whitelist()
+def download_sla_report(report):
+    scope = get_portal_scope()
+    require_portal_permission("view_sla_reports", scope)
+    row = frappe.db.get_value("SLA Report", report, ["customer", "report_file"], as_dict=True)
+    if not row or not row.report_file or not can_access_customer(scope, erpnext_customer=row.customer):
+        frappe.throw(_("Not permitted for this report."), frappe.PermissionError)
+    _audit("SLA Report Downloaded", scope, "SLA Report", report)
+    return _download_file_url(row.report_file)
+
+
+@frappe.whitelist()
+def download_pdf(doctype, name):
+    scope = get_portal_scope()
+    allowed = {"Quotation": "view_quotations", "Sales Invoice": "view_invoices", "Sales Order": "view_orders"}
+    permission = allowed.get(doctype)
+    if not permission:
+        frappe.throw(_("Unsupported document type."), frappe.PermissionError)
+    require_portal_permission(permission, scope)
+    doc = frappe.get_doc(doctype, name)
+    customer = doc.party_name if doctype == "Quotation" and doc.quotation_to == "Customer" else doc.customer
+    if not can_access_customer(scope, erpnext_customer=customer):
+        frappe.throw(_("Not permitted for this document."), frappe.PermissionError)
+    _audit("PDF Downloaded", scope, doctype, name)
+    frappe.local.response.filename = f"{name}.pdf"
+    frappe.local.response.filecontent = frappe.get_print(doctype, name, as_pdf=True)
+    frappe.local.response.type = "pdf"
 
 
 @frappe.whitelist()
@@ -294,21 +466,22 @@ def quotations(limit_page_length=20):
 @frappe.whitelist()
 def quotation_action(quotation, action, comment=None):
     scope = get_portal_scope()
+    require_portal_permission("view_quotations", scope)
     doc = frappe.get_doc("Quotation", quotation)
-    if not scope["internal"] and (doc.quotation_to != "Customer" or doc.party_name != scope["customer"]):
+    if doc.quotation_to != "Customer" or not can_access_customer(scope, erpnext_customer=doc.party_name):
         frappe.throw(_("Not permitted."), frappe.PermissionError)
-    if action == "accept":
-        doc.status = "Ordered"
-    elif action == "reject":
-        doc.status = "Lost"
-    elif action == "request_revision":
-        doc.add_comment("Comment", text=comment or _("Revision requested by customer."))
-        return {"status": "Revision Requested"}
-    else:
+    responses = {
+        "accept": ("Accepted", "Quotation Accepted"),
+        "reject": ("Declined", "Quotation Declined"),
+        "decline": ("Declined", "Quotation Declined"),
+        "request_revision": ("Revision Requested", "Quotation Revision Requested"),
+    }
+    if action not in responses:
         frappe.throw(_("Unsupported quotation action."))
-    doc.add_comment("Comment", text=comment or _("Portal action: {0}").format(action))
-    doc.save(ignore_permissions=False)
-    return {"status": doc.status}
+    response_status, event = responses[action]
+    doc.add_comment("Comment", text=comment or _("Customer portal response: {0}").format(response_status))
+    _audit(event, scope, "Quotation", quotation, {"comment": comment})
+    return {"status": response_status}
 
 
 @frappe.whitelist()
@@ -327,6 +500,7 @@ def projects(limit_page_length=20):
 @frappe.whitelist()
 def amc(limit_page_length=20):
     scope = get_portal_scope()
+    require_portal_permission("view_amc", scope)
     return frappe.get_all(
         "AMC Contract",
         filters=_scoped_filters(scope),
@@ -339,6 +513,7 @@ def amc(limit_page_length=20):
 @frappe.whitelist()
 def network_status():
     scope = get_portal_scope()
+    require_portal_permission("view_amc", scope)
     devices = frappe.get_all(
         "Network Device",
         filters=_scoped_filters(scope),
@@ -374,19 +549,35 @@ def notifications(limit_page_length=20):
 @frappe.whitelist()
 def global_search(q, limit_page_length=10):
     scope = get_portal_scope()
+    if not q or len(q.strip()) < 2:
+        return []
     term = f"%{q}%"
     limit = _limit_page_length(limit_page_length)
     results = []
-    search_specs = [
-        ("Sales Invoice", _scoped_filters(scope), ["name", "status"]),
-        ("Quotation", _scoped_filters(scope, {"quotation_to": "Customer"}, "party_name"), ["name", "status"]),
-        ("Project", _scoped_filters(scope), ["name", "project_name", "status"]),
-        (_ticket_doctype(), _scoped_filters(scope), ["name", "subject", "status"]),
-    ]
+    search_specs = []
+    if has_portal_permission("view_invoices", scope):
+        search_specs.append(("Sales Invoice", _scoped_filters(scope), ["name", "status"]))
+    if has_portal_permission("view_quotations", scope):
+        search_specs.append(("Quotation", _scoped_filters(scope, {"quotation_to": "Customer"}, "party_name"), ["name", "status"]))
+    if has_portal_permission("view_projects", scope):
+        search_specs.append(("Project", _scoped_filters(scope), ["name", "project_name", "status"]))
     for doctype, filters, fields in search_specs:
         filters["name"] = ["like", term]
         for row in frappe.get_all(doctype, filters=filters, fields=fields, limit_page_length=limit):
             row["doctype"] = doctype
+            results.append(row)
+    ticket_dt = _ticket_doctype()
+    ticket_rows = frappe.get_all(
+        ticket_dt,
+        filters=_ticket_filters(scope),
+        or_filters={"name": ["like", term], "subject": ["like", term]},
+        fields=["name", "subject", "status", "raised_by"],
+        order_by="modified desc",
+        limit_page_length=limit * 3,
+    )
+    for row in ticket_rows:
+        if _can_view_ticket_row(ticket_dt, row, scope):
+            row["doctype"] = ticket_dt
             results.append(row)
     return results[:limit]
 
@@ -394,8 +585,10 @@ def global_search(q, limit_page_length=10):
 @frappe.whitelist()
 def portal_customers(limit_page_length=50):
     scope = get_portal_scope()
-    if scope["internal"]:
+    if scope["privileged"] or (scope["internal"] and scope["access_all_customers"]):
         filters = {}
+    elif scope["internal"]:
+        filters = {"name": ["in", scope["allowed_customers"] or [""]]}
     else:
         filters = {"name": scope["portal_customer"]}
     return frappe.get_all(
@@ -439,6 +632,28 @@ def service_departments():
         fields=["name", "department_name", "category", "route_to_team"],
         order_by="department_name asc",
     )
+
+
+@frappe.whitelist()
+def service_entitlements(customer=None):
+    scope = get_portal_scope()
+    portal_customer, erpnext_customer = _resolve_ticket_customer(scope, customer)
+    filters = {
+        "portal_customer": portal_customer,
+        "customer": erpnext_customer,
+        "status": "Active",
+        "allow_ticket_creation": 1,
+        "valid_from": ["<=", today()],
+        "valid_until": [">=", today()],
+    }
+    rows = frappe.get_all(
+        "Customer Service Entitlement",
+        filters=filters,
+        fields=["name", "service_name", "category", "service_department", "support_hours", "sla_policy", "response_target", "resolution_target", "support_team", "covered_assets", "customer_visible_coverage", "valid_until"],
+        order_by="service_name asc",
+        limit_page_length=100,
+    )
+    return [row for row in rows if can_access_service_department(scope, row.service_department)]
 
 
 @frappe.whitelist()
@@ -518,7 +733,11 @@ def similar_tickets(customer, service_department, subject, limit_page_length=5):
 def portal_staff(portal_customer=None, limit_page_length=50):
     scope = get_portal_scope()
     if scope["internal"]:
-        filters = {"portal_customer": portal_customer} if portal_customer else {}
+        require_portal_permission("manage_staff", scope)
+        if portal_customer and not can_access_customer(scope, portal_customer=portal_customer):
+            frappe.throw(_("Not permitted for this customer."), frappe.PermissionError)
+        allowed = [portal_customer] if portal_customer else scope["allowed_customers"]
+        filters = {} if scope["privileged"] or scope["access_all_customers"] else {"portal_customer": ["in", allowed or [""]]}
     else:
         require_portal_permission("manage_staff", scope)
         filters = {"portal_customer": scope["portal_customer"]}
@@ -535,7 +754,11 @@ def portal_staff(portal_customer=None, limit_page_length=50):
 def portal_departments(portal_customer=None, limit_page_length=50):
     scope = get_portal_scope()
     if scope["internal"]:
-        filters = {"portal_customer": portal_customer} if portal_customer else {}
+        require_portal_permission("manage_departments", scope)
+        if portal_customer and not can_access_customer(scope, portal_customer=portal_customer):
+            frappe.throw(_("Not permitted for this customer."), frappe.PermissionError)
+        allowed = [portal_customer] if portal_customer else scope["allowed_customers"]
+        filters = {} if scope["privileged"] or scope["access_all_customers"] else {"portal_customer": ["in", allowed or [""]]}
     else:
         filters = {"portal_customer": scope["portal_customer"]}
     return frappe.get_all(
@@ -553,11 +776,12 @@ def save_department(department_name, portal_customer=None, department=None, mana
     portal_customer = portal_customer if scope["internal"] else scope["portal_customer"]
     if not scope["internal"]:
         require_portal_permission("manage_departments", scope)
+    else:
+        require_portal_permission("manage_departments", scope)
+        if not can_access_customer(scope, portal_customer=portal_customer):
+            frappe.throw(_("Not permitted for this customer."), frappe.PermissionError)
     if not frappe.db.exists("Portal Customer", portal_customer):
         frappe.throw(_("Portal Customer is required."), frappe.ValidationError)
-    if permission_group and not scope["internal"] and frappe.db.get_value("Portal Permission Group", permission_group, "internal_only"):
-        frappe.throw(_("Customer administrators cannot assign internal-only permission groups."), frappe.PermissionError)
-
     doc = frappe.get_doc("Portal Department", department) if department else frappe.new_doc("Portal Department")
     if not scope["internal"] and doc.name and doc.portal_customer != scope["portal_customer"]:
         frappe.throw(_("Not permitted for this portal account."), frappe.PermissionError)
@@ -575,9 +799,12 @@ def permission_groups(limit_page_length=100):
     scope = get_portal_scope()
     if not scope["internal"] and not has_portal_permission("manage_permissions", scope):
         frappe.throw(_("Not permitted for this portal account."), frappe.PermissionError)
+    filters = {"enabled": 1}
+    if not scope["internal"]:
+        filters["internal_only"] = 0
     return frappe.get_all(
         "Portal Permission Group",
-        filters={"enabled": 1},
+        filters=filters,
         fields=["name", "group_name", "read_only", "create_ticket", "reply_ticket", "view_company_tickets", "view_invoices"],
         order_by="group_name asc",
         limit_page_length=_limit_page_length(limit_page_length),
@@ -593,6 +820,12 @@ def invite_staff(email, full_name=None, portal_customer=None, department=None, p
 
     if not frappe.db.exists("Portal Customer", portal_customer):
         frappe.throw(_("Portal Customer is required."), frappe.ValidationError)
+    if department and frappe.db.get_value("Portal Department", department, "portal_customer") != portal_customer:
+        frappe.throw(_("Department does not belong to this customer."), frappe.PermissionError)
+    if permission_group and frappe.db.get_value("Portal Permission Group", permission_group, "internal_only"):
+        frappe.throw(_("Customer staff cannot use an internal permission group."), frappe.PermissionError)
+    if user_type not in ("Customer Company Administrator", "Customer Staff", "Customer Read Only"):
+        frappe.throw(_("Invalid customer user type."), frappe.ValidationError)
 
     user_name = frappe.db.get_value("User", {"email": email}, "name")
     if not user_name:
@@ -753,12 +986,14 @@ def announcements():
 
 def recent_activities(scope):
     rows = []
-    for doctype, filters, title_field in [
-        ("Sales Invoice", _scoped_filters(scope, {"docstatus": 1}), "name"),
-        ("Quotation", _scoped_filters(scope, {"quotation_to": "Customer"}, "party_name"), "name"),
-        (_ticket_doctype(), _scoped_filters(scope), "subject"),
-        ("Project", _scoped_filters(scope), "project_name"),
-    ]:
+    activity_specs = []
+    if has_portal_permission("view_invoices", scope):
+        activity_specs.append(("Sales Invoice", _scoped_filters(scope, {"docstatus": 1}), "name"))
+    if has_portal_permission("view_quotations", scope):
+        activity_specs.append(("Quotation", _scoped_filters(scope, {"quotation_to": "Customer"}, "party_name"), "name"))
+    if has_portal_permission("view_projects", scope):
+        activity_specs.append(("Project", _scoped_filters(scope), "project_name"))
+    for doctype, filters, title_field in activity_specs:
         for row in frappe.get_all(
             doctype,
             filters=filters,
@@ -768,6 +1003,8 @@ def recent_activities(scope):
         ):
             row["doctype"] = doctype
             rows.append(row)
+    for row in tickets(8):
+        rows.append({"name": row.name, "title": row.subject, "modified": row.modified, "doctype": _ticket_doctype()})
     return sorted(rows, key=lambda item: item.modified, reverse=True)[:8]
 
 
@@ -887,13 +1124,48 @@ def _validate_customer_department(scope, portal_customer, customer_department):
     return customer_department
 
 
+def _validate_entitlement(scope, portal_customer, erpnext_customer, entitlement):
+    if not entitlement:
+        frappe.throw(_("Select an active covered service."), frappe.ValidationError)
+    row = frappe.db.get_value(
+        "Customer Service Entitlement",
+        entitlement,
+        [
+            "name", "portal_customer", "customer", "service_department", "status", "valid_from", "valid_until",
+            "allow_ticket_creation", "sla_policy", "response_target", "resolution_target", "support_team",
+        ],
+        as_dict=True,
+    )
+    if not row:
+        frappe.throw(_("Select a valid covered service."), frappe.DoesNotExistError)
+    if row.portal_customer != portal_customer or row.customer != erpnext_customer:
+        frappe.throw(_("The selected service does not belong to this customer."), frappe.PermissionError)
+    if row.status != "Active" or not cint(row.allow_ticket_creation):
+        frappe.throw(_("The selected service is not available for ticket creation."), frappe.PermissionError)
+    current = getdate(today())
+    if (row.valid_from and getdate(row.valid_from) > current) or (row.valid_until and getdate(row.valid_until) < current):
+        frappe.throw(_("The selected service entitlement is outside its coverage period."), frappe.PermissionError)
+    if not can_access_service_department(scope, row.service_department):
+        frappe.throw(_("Not permitted for this service department."), frappe.PermissionError)
+    return row
+
+
 def _apply_service_route(doc, service_department):
     route_to_team = frappe.db.get_value("Portal Service Department", service_department, "route_to_team")
     if route_to_team and hasattr(doc, "agent_group"):
         doc.agent_group = route_to_team
 
 
-def _upsert_ticket_metadata(ticket_doctype, ticket, scope, erpnext_customer, portal_customer, service_department, customer_department):
+def _upsert_ticket_metadata(
+    ticket_doctype,
+    ticket,
+    scope,
+    erpnext_customer,
+    portal_customer,
+    service_department,
+    customer_department,
+    entitlement=None,
+):
     name = frappe.db.get_value("Portal Ticket Metadata", {"ticket_doctype": ticket_doctype, "ticket": ticket}, "name")
     doc = frappe.get_doc("Portal Ticket Metadata", name) if name else frappe.new_doc("Portal Ticket Metadata")
     doc.ticket_doctype = ticket_doctype
@@ -902,6 +1174,10 @@ def _upsert_ticket_metadata(ticket_doctype, ticket, scope, erpnext_customer, por
     doc.portal_customer = portal_customer
     doc.service_department = service_department
     doc.customer_department = customer_department
+    doc.service_entitlement = entitlement.name if entitlement else None
+    doc.sla_policy = entitlement.sla_policy if entitlement else None
+    doc.response_target = entitlement.response_target if entitlement else None
+    doc.resolution_target = entitlement.resolution_target if entitlement else None
     doc.requesting_user = frappe.session.user
     doc.created_by_type = "Internal" if scope["internal"] else "Customer"
     doc.internal_created_by = frappe.session.user if scope["internal"] else None
@@ -910,6 +1186,7 @@ def _upsert_ticket_metadata(ticket_doctype, ticket, scope, erpnext_customer, por
             "scope": scope["user_type"],
             "service_department": service_department,
             "customer_department": customer_department,
+            "service_entitlement": entitlement.name if entitlement else None,
         }
     )
     doc.save(ignore_permissions=True)
@@ -979,3 +1256,13 @@ def _audit(event, scope, reference_doctype=None, reference_name=None, details=No
     doc.ip_address = frappe.local.request_ip if getattr(frappe.local, "request_ip", None) else None
     doc.details = json.dumps(details or {})
     doc.insert(ignore_permissions=True)
+
+
+def _download_file_url(file_url):
+    file_name = frappe.db.get_value("File", {"file_url": file_url}, "name")
+    if not file_name:
+        frappe.throw(_("The attached file could not be found."), frappe.DoesNotExistError)
+    file_doc = frappe.get_doc("File", file_name)
+    frappe.local.response.filename = file_doc.file_name
+    frappe.local.response.filecontent = file_doc.get_content()
+    frappe.local.response.type = "download"
